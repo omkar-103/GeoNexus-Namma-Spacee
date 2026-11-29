@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { IndoorAStarRouter } from './astar.ts';
-import type { Obstacle } from '../../types/index.ts';
+import type { Doorway, Obstacle } from '../../types/index.ts';
 
 test('IndoorAStarRouter finds straight path on open grid', () => {
   const router = new IndoorAStarRouter({
@@ -14,12 +14,13 @@ test('IndoorAStarRouter finds straight path on open grid', () => {
 
   router.setObstacles([]);
 
-  const result = router.findRoute({ x: -5, y: 0, z: 0 }, { x: 5, y: 0, z: 0 });
+  const result = router.findRoute({ x: -5, y: 0.1, z: 0 }, { x: 5, y: 0.1, z: 0 });
 
   assert.equal(result.success, true);
   assert.ok(result.totalDistanceMeters >= 9.8 && result.totalDistanceMeters <= 10.2);
   assert.equal(result.validation.passed, true);
   assert.equal(result.validation.wallCollisionsDetected, 0);
+  assert.equal(result.validation.corridorClearanceMet, true);
 });
 
 test('IndoorAStarRouter navigates around an obstacle wall', () => {
@@ -44,7 +45,7 @@ test('IndoorAStarRouter navigates around an obstacle wall', () => {
 
   router.setObstacles([wall]);
 
-  const result = router.findRoute({ x: -4, y: 0, z: 0 }, { x: 4, y: 0, z: 0 });
+  const result = router.findRoute({ x: -4, y: 0.1, z: 0 }, { x: 4, y: 0.1, z: 0 });
 
   assert.equal(result.success, true);
   // Route must detour around Z > 3 or Z < -3, so distance must be greater than straight line 8m
@@ -53,7 +54,7 @@ test('IndoorAStarRouter navigates around an obstacle wall', () => {
   assert.equal(result.validation.passed, true);
   assert.equal(result.validation.wallCollisionsDetected, 0);
 
-  // Check that no waypoint passes right inside the wall
+  // Check that no waypoint penetrates the wall bounding box
   for (const wp of result.waypoints) {
     const insideWall =
       wp.x >= wall.bounds.minX &&
@@ -62,6 +63,118 @@ test('IndoorAStarRouter navigates around an obstacle wall', () => {
       wp.z <= wall.bounds.maxZ;
     assert.equal(insideWall, false, `Waypoint at (${wp.x}, ${wp.z}) must not penetrate wall`);
   }
+});
+
+test('IndoorAStarRouter detours around furniture obstacles', () => {
+  const router = new IndoorAStarRouter({
+    minX: -10,
+    maxX: 10,
+    minZ: -10,
+    maxZ: 10,
+    cellSize: 0.4,
+  });
+
+  const conferenceTable: Obstacle = {
+    id: 'furn-table',
+    name: 'Boardroom Table',
+    type: 'furniture',
+    bounds: { minX: -2, maxX: 2, minZ: -1.5, maxZ: 1.5 },
+    height: 0.8,
+    elevation: 0,
+    isTraversable: false,
+  };
+
+  router.setObstacles([conferenceTable]);
+
+  const result = router.findRoute({ x: -4, y: 0.1, z: 0 }, { x: 4, y: 0.1, z: 0 });
+  assert.equal(result.success, true);
+  assert.ok(result.totalDistanceMeters > 8.0);
+  assert.equal(result.validation.wallCollisionsDetected, 0);
+  assert.equal(result.validation.passed, true);
+});
+
+test('IndoorAStarRouter prevents diagonal corner cutting', () => {
+  const router = new IndoorAStarRouter({
+    minX: -5,
+    maxX: 5,
+    minZ: -5,
+    maxZ: 5,
+    cellSize: 0.5,
+  });
+
+  // Two diagonal corner walls touching at a single vertex: (0,0) to (1,1)
+  // Wall A: x in [0, 1], z in [0, 1]
+  // Wall B: x in [-1, 0], z in [-1, 0]
+  // Movement from (-0.5, 0.5) to (0.5, -0.5) must not cut diagonally across the shared corner
+  const cornerWalls: Obstacle[] = [
+    {
+      id: 'corner-a',
+      name: 'Corner A',
+      type: 'wall',
+      bounds: { minX: 0, maxX: 1.5, minZ: 0, maxZ: 1.5 },
+      height: 3,
+      elevation: 0,
+      isTraversable: false,
+    },
+    {
+      id: 'corner-b',
+      name: 'Corner B',
+      type: 'wall',
+      bounds: { minX: -1.5, maxX: 0, minZ: -1.5, maxZ: 0 },
+      height: 3,
+      elevation: 0,
+      isTraversable: false,
+    },
+  ];
+
+  router.setObstacles(cornerWalls);
+
+  const result = router.findRoute({ x: -2.0, y: 0.1, z: 1.5 }, { x: 1.5, y: 0.1, z: -2.0 });
+  assert.equal(result.success, true);
+  // Route must navigate around the outside rather than cutting the diagonal
+  assert.equal(result.validation.wallCollisionsDetected, 0);
+  assert.equal(result.validation.passed, true);
+});
+
+test('IndoorAStarRouter traverses open doorways and avoids closed doors', () => {
+  const router = new IndoorAStarRouter({
+    minX: -10,
+    maxX: 10,
+    minZ: -10,
+    maxZ: 10,
+    cellSize: 0.4,
+  });
+
+  // Long dividing wall spanning x = 0, z from -8 to 8
+  const dividingWall: Obstacle = {
+    id: 'div-wall',
+    name: 'Room Dividing Wall',
+    type: 'wall',
+    bounds: { minX: -0.3, maxX: 0.3, minZ: -8, maxZ: 8 },
+    height: 3,
+    elevation: 0,
+    isTraversable: false,
+  };
+
+  // Open Doorway at z = 0, width = 1.6m
+  const doorway: Doorway = {
+    id: 'door-portal',
+    name: 'Main Corridor Doorway',
+    position: { x: 0, y: 0, z: 0 },
+    width: 1.6,
+    connectsRooms: ['East Room', 'West Room'],
+    isOpen: true,
+  };
+
+  router.setObstacles([dividingWall], [doorway]);
+
+  const result = router.findRoute({ x: -4, y: 0.1, z: 0 }, { x: 4, y: 0.1, z: 0 });
+  assert.equal(result.success, true);
+  // Direct traversal through doorway should be approximately 8 meters
+  assert.ok(result.totalDistanceMeters >= 7.8 && result.totalDistanceMeters <= 8.5);
+  assert.equal(result.validation.wallCollisionsDetected, 0);
+  assert.equal(result.validation.passed, true);
+  assert.ok(result.validation.traversedDoorways.includes('Main Corridor Doorway'));
 });
 
 test('IndoorAStarRouter reports unreachable when completely blocked', () => {
@@ -115,7 +228,7 @@ test('IndoorAStarRouter reports unreachable when completely blocked', () => {
 
   router.setObstacles(surroundingWalls);
 
-  const result = router.findRoute({ x: -2, y: 0, z: -2 }, { x: 3, y: 0, z: 3 });
+  const result = router.findRoute({ x: -2, y: 0.1, z: -2 }, { x: 3, y: 0.1, z: 3 });
   assert.equal(result.success, false);
   assert.ok(result.unreachableReason !== undefined);
   assert.equal(result.validation.passed, false);

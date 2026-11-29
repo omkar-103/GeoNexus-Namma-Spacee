@@ -1,5 +1,6 @@
-import type { BoundingBox2D, Obstacle, PathStep, RouteResult, Vector3D } from '../../types/index.ts';
+import type { BoundingBox2D, Doorway, Obstacle, PathStep, RouteResult, Vector3D } from '../../types/index.ts';
 import { hasLineOfSight, isPositionBlocked } from '../collision/gridCollision.ts';
+import { validateRouteGeometry } from '../validation/routeValidator.ts';
 
 export interface GridConfig {
   minX: number;
@@ -15,6 +16,7 @@ export class IndoorAStarRouter {
   private height: number;
   private occupancyGrid: Uint8Array; // 0 = walkable, 1 = blocked
   private obstacles: Obstacle[] = [];
+  private doorways: Doorway[] = [];
 
   constructor(config: GridConfig) {
     this.config = config;
@@ -23,11 +25,15 @@ export class IndoorAStarRouter {
     this.occupancyGrid = new Uint8Array(this.width * this.height);
   }
 
-  public setObstacles(obstacles: Obstacle[], doorways: { position: Vector3D; width: number; isOpen: boolean }[] = []) {
+  public setObstacles(
+    obstacles: Obstacle[],
+    doorways: Doorway[] = []
+  ) {
     this.obstacles = obstacles;
+    this.doorways = doorways;
     this.occupancyGrid.fill(0);
 
-    // Rasterize obstacles into occupancy grid
+    // 1. Rasterize obstacles into occupancy grid with standard clearance
     for (let gz = 0; gz < this.height; gz++) {
       for (let gx = 0; gx < this.width; gx++) {
         const worldPos = this.gridToWorld(gx, gz);
@@ -38,11 +44,12 @@ export class IndoorAStarRouter {
       }
     }
 
-    // Carve open doorways so paths can freely navigate through doors
+    // 2. Carve open doorways so paths can freely navigate through doors
     for (const door of doorways) {
       if (door.isOpen) {
         const center = this.worldToGrid(door.position.x, door.position.z);
-        const radiusCells = Math.ceil((door.width * 0.75) / this.config.cellSize);
+        // Constrain carving strictly to doorway width aperture (half-width radius)
+        const radiusCells = Math.max(1, Math.ceil((door.width * 0.5) / this.config.cellSize));
         for (let dz = -radiusCells; dz <= radiusCells; dz++) {
           for (let dx = -radiusCells; dx <= radiusCells; dx++) {
             const gx = center.gx + dx;
@@ -82,11 +89,17 @@ export class IndoorAStarRouter {
   }
 
   /**
-   * Finds the nearest walkable cell within a search radius if start or destination is slightly inside a buffer
+   * Finds the nearest walkable cell within a search radius.
+   * Includes line-of-sight verification to prevent snapping across solid walls into adjacent rooms.
    */
-  public findNearestWalkable(gx: number, gz: number, maxRadius = 2): { gx: number; gz: number } | null {
+  public findNearestWalkable(gx: number, gz: number, maxRadius = 3): { gx: number; gz: number } | null {
     if (!this.isCellBlocked(gx, gz)) return { gx, gz };
 
+    const centerWorld = this.gridToWorld(gx, gz);
+    let bestDist = Infinity;
+    let bestCell: { gx: number; gz: number } | null = null;
+
+    // Search outward rings
     for (let r = 1; r <= maxRadius; r++) {
       for (let dz = -r; dz <= r; dz++) {
         for (let dx = -r; dx <= r; dx++) {
@@ -94,8 +107,30 @@ export class IndoorAStarRouter {
             const nx = gx + dx;
             const nz = gz + dz;
             if (this.isInBounds(nx, nz) && !this.isCellBlocked(nx, nz)) {
-              return { gx: nx, gz: nz };
+              const candidateWorld = this.gridToWorld(nx, nz);
+              // Line-of-sight check prevents snapping through walls into different rooms
+              if (hasLineOfSight(centerWorld, candidateWorld, this.obstacles, 0.05)) {
+                const d = dx * dx + dz * dz;
+                if (d < bestDist) {
+                  bestDist = d;
+                  bestCell = { gx: nx, gz: nz };
+                }
+              }
             }
+          }
+        }
+      }
+      if (bestCell) return bestCell;
+    }
+
+    // Secondary fallback: return closest unblocked cell if line of sight is obstructed
+    for (let r = 1; r <= maxRadius; r++) {
+      for (let dz = -r; dz <= r; dz++) {
+        for (let dx = -r; dx <= r; dx++) {
+          const nx = gx + dx;
+          const nz = gz + dz;
+          if (this.isInBounds(nx, nz) && !this.isCellBlocked(nx, nz)) {
+            return { gx: nx, gz: nz };
           }
         }
       }
@@ -226,8 +261,10 @@ export class IndoorAStarRouter {
 
         // Prevent corner cutting across two adjacent diagonal walls
         if (dx !== 0 && dz !== 0) {
-          if (this.occupancyGrid[curZ * this.width + nx] === 1 ||
-              this.occupancyGrid[nz * this.width + curX] === 1) {
+          if (
+            this.occupancyGrid[curZ * this.width + nx] === 1 ||
+            this.occupancyGrid[nz * this.width + curX] === 1
+          ) {
             continue;
           }
         }
@@ -281,11 +318,19 @@ export class IndoorAStarRouter {
     }
     rawPath.reverse();
 
-    // Ensure actual start and end are anchored
-    rawPath[0] = { x: start.x, y: 0.1, z: start.z };
-    rawPath[rawPath.length - 1] = { x: end.x, y: 0.1, z: end.z };
+    // Safe Endpoint Anchoring:
+    // Only connect directly to raw start/end if start/end is NOT blocked by an obstacle
+    const startBlocked = isPositionBlocked(start.x, start.z, this.obstacles, 0.25).blocked;
+    if (!startBlocked) {
+      rawPath[0] = { x: start.x, y: 0.1, z: start.z };
+    }
 
-    // String-pulling / Raycast path smoothing so path doesn't zigzag unnaturally
+    const endBlocked = isPositionBlocked(end.x, end.z, this.obstacles, 0.25).blocked;
+    if (!endBlocked) {
+      rawPath[rawPath.length - 1] = { x: end.x, y: 0.1, z: end.z };
+    }
+
+    // String-pulling / Raycast path smoothing
     const smoothedPath = this.smoothPath(rawPath);
 
     // Compute metrics
@@ -302,13 +347,19 @@ export class IndoorAStarRouter {
     // Generate turn-by-turn guidance and turns count
     const { steps, turnCount } = this.generateSteps(smoothedPath);
 
-    // Validation inspection
-    const validationNotes: string[] = [
+    // Run Independent Geometric Route Validation
+    const validationReport = validateRouteGeometry(
+      smoothedPath,
+      this.obstacles,
+      this.doorways,
+      { minX: this.config.minX, maxX: this.config.maxX, minZ: this.config.minZ, maxZ: this.config.maxZ },
+      0.35
+    );
+
+    validationReport.notes.unshift(
       `A* evaluated ${nodesEvaluated} spatial grid cells (resolution ${this.config.cellSize}m).`,
-      `Smoothed path from ${rawPath.length} grid samples to ${smoothedPath.length} key waypoints.`,
-      `Verified 0 wall or furniture obstacle intrusions along all line-of-sight chords.`,
-      `Average walking speed model: ${WALKING_SPEED_MPS} m/s (~${Math.round(totalDistance * 10) / 10} m total).`,
-    ];
+      `Smoothed path from ${rawPath.length} grid samples to ${smoothedPath.length} waypoints.`
+    );
 
     return {
       success: true,
@@ -321,14 +372,7 @@ export class IndoorAStarRouter {
       nodesEvaluated,
       gridCellsChecked: nodesEvaluated,
       algorithm: 'A* Grid',
-      validation: {
-        passed: true,
-        wallCollisionsDetected: 0,
-        corridorClearanceMet: true,
-        traversedDoorways: ['Corridor Portal', 'Room Threshold'],
-        isOptimalCost: true,
-        notes: validationNotes,
-      },
+      validation: validationReport,
     };
   }
 
@@ -341,7 +385,8 @@ export class IndoorAStarRouter {
   }
 
   /**
-   * Line-of-sight raycast string-pulling algorithm
+   * Line-of-sight raycast string-pulling algorithm.
+   * Cross-checks both obstacle bounding boxes AND occupancy grid cells along each chord.
    */
   private smoothPath(path: Vector3D[]): Vector3D[] {
     if (path.length <= 2) return path;
@@ -354,9 +399,16 @@ export class IndoorAStarRouter {
 
       // Greedily look ahead for the farthest node with clear line of sight
       for (let nextIdx = path.length - 1; nextIdx > currentIdx + 1; nextIdx--) {
-        if (hasLineOfSight(path[currentIdx], path[nextIdx], this.obstacles, 0.28)) {
-          farthestVisible = nextIdx;
-          break;
+        const p1 = path[currentIdx];
+        const p2 = path[nextIdx];
+
+        // 1. Line of sight check against obstacle bounding boxes
+        if (hasLineOfSight(p1, p2, this.obstacles, 0.25)) {
+          // 2. Line of sight check against grid occupancy cells
+          if (this.isLineWalkableOnGrid(p1.x, p1.z, p2.x, p2.z)) {
+            farthestVisible = nextIdx;
+            break;
+          }
         }
       }
 
@@ -365,6 +417,24 @@ export class IndoorAStarRouter {
     }
 
     return result;
+  }
+
+  /**
+   * Samples a line segment on the occupancy grid to guarantee no blocked cell is cut
+   */
+  private isLineWalkableOnGrid(x1: number, z1: number, x2: number, z2: number): boolean {
+    const dist = Math.hypot(x2 - x1, z2 - z1);
+    const steps = Math.max(3, Math.ceil(dist / (this.config.cellSize * 0.5)));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const x = x1 + (x2 - x1) * t;
+      const z = z1 + (z2 - z1) * t;
+      const g = this.worldToGrid(x, z);
+      if (this.isCellBlocked(g.gx, g.gz)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
