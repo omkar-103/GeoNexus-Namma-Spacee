@@ -29,6 +29,7 @@ import {
   Layers,
   MapPin,
   ShieldAlert,
+  ShieldCheck,
   Grid,
   Footprints,
   Play,
@@ -39,6 +40,9 @@ import {
   Sparkles,
   ArrowUp,
   ArrowDown,
+  RefreshCw,
+  Crosshair,
+  X,
 } from 'lucide-react';
 
 export type CameraViewMode = 'orbit' | 'first_person' | 'top_down';
@@ -59,6 +63,10 @@ interface SpatialViewerProps {
   onToggleLabels: () => void;
   customModelUrl?: string | null;
   onNavigateToPoi: (poi: POI) => void;
+  onClearRoute?: () => void;
+  onRecalculateRoute?: () => void;
+  onPickCoordinate?: (coord: { x: number; z: number }) => void;
+  isPickingCoordinate?: boolean;
 }
 
 // Pre-allocated scratch objects to prevent garbage collection and eliminate frame stutter
@@ -86,6 +94,10 @@ export const SpatialViewer: React.FC<SpatialViewerProps> = ({
   onToggleLabels,
   customModelUrl,
   onNavigateToPoi,
+  onClearRoute,
+  onRecalculateRoute,
+  onPickCoordinate,
+  isPickingCoordinate = false,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const minimapCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -641,11 +653,52 @@ export const SpatialViewer: React.FC<SpatialViewerProps> = ({
     return () => clearTimeout(timeout);
   }, [activeFloor, obstacles, doorways, updatePOIClusterMeshes]);
 
-  // 3. POI selection or list change update
+  // 3. POI selection or list change update + Smooth Camera Fly-To Framing
+  const prevSelectedPoiRef = useRef<string | null>(selectedPoiId);
   useEffect(() => {
     if (cameraRef.current && controlsRef.current) {
       const dist = cameraRef.current.position.distanceTo(controlsRef.current.target);
       updatePOIClusterMeshes(dist, true);
+
+      // Camera Focus & Fly-To when selected POI changes externally (e.g. from Search or Catalog)
+      if (selectedPoiId && selectedPoiId !== prevSelectedPoiRef.current) {
+        prevSelectedPoiRef.current = selectedPoiId;
+        const targetPoi = pois.find((p) => p.id === selectedPoiId);
+
+        if (targetPoi && stateRef.current.viewMode === 'orbit') {
+          const targetCenter = new THREE.Vector3(targetPoi.position.x, 1.2, targetPoi.position.z);
+          const currentCamPos = cameraRef.current.position.clone();
+          const currentTarget = controlsRef.current.target.clone();
+
+          // Direction from current target to camera
+          const dir = currentCamPos.clone().sub(currentTarget).normalize();
+          const targetCamPos = targetCenter.clone().add(dir.multiplyScalar(13.5));
+          targetCamPos.y = Math.max(8.5, targetCamPos.y);
+
+          cameraAnimRef.current = {
+            active: true,
+            startTime: performance.now(),
+            duration: 650,
+            startPos: currentCamPos,
+            targetPos: targetCamPos,
+            startTarget: currentTarget,
+            endTarget: targetCenter,
+          };
+        } else if (targetPoi && stateRef.current.viewMode === 'top_down') {
+          const targetCenter = new THREE.Vector3(targetPoi.position.x, 0, targetPoi.position.z);
+          cameraAnimRef.current = {
+            active: true,
+            startTime: performance.now(),
+            duration: 550,
+            startPos: cameraRef.current.position.clone(),
+            targetPos: new THREE.Vector3(targetPoi.position.x, 30, targetPoi.position.z + 0.01),
+            startTarget: controlsRef.current.target.clone(),
+            endTarget: targetCenter,
+          };
+        }
+      } else {
+        prevSelectedPoiRef.current = selectedPoiId;
+      }
     }
   }, [pois, selectedPoiId, updatePOIClusterMeshes]);
 
@@ -654,7 +707,7 @@ export const SpatialViewer: React.FC<SpatialViewerProps> = ({
     const group = routeLineGroupRef.current;
     group.clear();
 
-    if (!activeRoute || activeRoute.path.length < 2) return;
+    if (!activeRoute || !activeRoute.success || activeRoute.path.length < 2) return;
 
     const points = activeRoute.path.map((p) => new THREE.Vector3(p.x, 0.08, p.z));
 
@@ -798,6 +851,23 @@ export const SpatialViewer: React.FC<SpatialViewerProps> = ({
     _mouseVec.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 
     _raycaster.setFromCamera(_mouseVec, cameraRef.current);
+
+    // Coordinate Pick Mode for Add POI Form
+    if (isPickingCoordinate) {
+      const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      const hitPoint = new THREE.Vector3();
+      if (_raycaster.ray.intersectPlane(floorPlane, hitPoint)) {
+        const clampedX = Math.max(-15.0, Math.min(15.0, hitPoint.x));
+        const clampedZ = Math.max(-13.0, Math.min(13.0, hitPoint.z));
+        if (onPickCoordinate) {
+          onPickCoordinate({
+            x: Math.round(clampedX * 10) / 10,
+            z: Math.round(clampedZ * 10) / 10,
+          });
+        }
+      }
+      return;
+    }
 
     const intersects = _raycaster.intersectObjects(poiPinsGroupRef.current.children, true);
     if (intersects.length > 0) {
@@ -1295,6 +1365,63 @@ export const SpatialViewer: React.FC<SpatialViewerProps> = ({
             >
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
+
+            {/* Recalculate Route Action */}
+            {onRecalculateRoute && (
+              <button
+                onClick={onRecalculateRoute}
+                title="Recalculate path from current player position"
+                className="p-2 rounded-lg bg-[#202730] hover:bg-[#28323e] text-[#6ab7a8] hover:text-white border border-[#303943] transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            {/* Clear Route Action */}
+            {onClearRoute && (
+              <button
+                onClick={onClearRoute}
+                title="Clear route & return to free roaming"
+                className="p-2 rounded-lg bg-[#2b1d1d] hover:bg-[#3d2222] text-[#d97777] hover:text-white border border-[#482828] transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Unreachable Route Alert Banner */}
+      {activeRoute && !activeRoute.success && (
+        <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-20 pointer-events-auto max-w-md w-full px-4 animate-fadeIn">
+          <div className="p-3.5 rounded-xl bg-[#231717]/95 border border-[#482828] text-white shadow-2xl flex items-start justify-between gap-3 backdrop-blur-md">
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-5 h-5 text-[#d97777] shrink-0 mt-0.5" />
+              <div>
+                <div className="text-xs font-bold text-[#d97777]">Destination Unreachable</div>
+                <div className="text-[11px] text-slate-300 mt-0.5 leading-relaxed">
+                  {activeRoute.unreachableReason || 'Destination is partitioned off by architectural walls or locked barriers.'}
+                </div>
+              </div>
+            </div>
+            {onClearRoute && (
+              <button
+                onClick={onClearRoute}
+                className="px-2.5 py-1 rounded-lg bg-[#2b1d1d] hover:bg-[#3d2222] text-slate-200 border border-[#482828] text-xs font-medium shrink-0"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Coordinate Pick Active Indicator HUD */}
+      {isPickingCoordinate && (
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none animate-fadeIn">
+          <div className="px-4 py-2 rounded-xl bg-[#141b24]/95 border border-[#6ab7a8] shadow-2xl flex items-center gap-2 text-xs font-medium text-white">
+            <Crosshair className="w-4 h-4 text-[#6ab7a8] animate-spin" />
+            <span>Coordinate Pick Active: Click anywhere on the 3D floor to place POI coordinates</span>
           </div>
         </div>
       )}

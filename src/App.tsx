@@ -15,6 +15,7 @@ import {
 } from './data/demoEnvironment.ts';
 import { getFloorEnvironment } from './data/multiFloorData.ts';
 import { IndoorAStarRouter } from './engine/pathfinding/astar.ts';
+import { validatePOIList } from './engine/validation/poiValidation.ts';
 import { TopBar } from './components/layout/TopBar.tsx';
 import { Sidebar, ActiveWorkspace } from './components/layout/Sidebar.tsx';
 import { SpatialViewer } from './components/viewer/SpatialViewer.tsx';
@@ -48,6 +49,10 @@ export default function App() {
 
   // User starting position (Elevator Lobby)
   const [userPosition, setUserPosition] = useState<Vector3D>({ x: -12.5, y: 1.65, z: 8.0 });
+
+  // Coordinate Picking State for Add POI Form
+  const [pickedCoordinate, setPickedCoordinate] = useState<{ x: number; z: number } | null>(null);
+  const [isPickingCoordinate, setIsPickingCoordinate] = useState<boolean>(false);
 
   // Inspection overlays
   const [showObstacleBounds, setShowObstacleBounds] = useState<boolean>(false);
@@ -107,7 +112,7 @@ export default function App() {
             timestamp: new Date().toISOString(),
             action: 'Route Calculated via A*',
             actor: 'Indoor A* Pathfinder',
-            details: `Calculated ${routeResult.totalDistanceMeters}m safe path to ${targetPoi.name} (0 wall collisions).`,
+            details: `Calculated ${routeResult.totalDistanceMeters}m safe path to ${targetPoi.name} (${routeResult.validation.wallCollisionsDetected} wall collisions).`,
           },
           ...prev.provenanceHistory,
         ],
@@ -116,9 +121,30 @@ export default function App() {
     [router, userPosition]
   );
 
+  const handleClearRoute = useCallback(() => {
+    setActiveRoute(null);
+  }, []);
+
+  const handleRecalculateRoute = useCallback(() => {
+    const target = pois.find((p) => p.id === selectedPoiId);
+    if (target) {
+      handleNavigateToPoi(target);
+    }
+  }, [handleNavigateToPoi, pois, selectedPoiId]);
+
   const selectedPoi = useMemo(() => {
     return pois.find((p) => p.id === selectedPoiId) || null;
   }, [pois, selectedPoiId]);
+
+  // Aggregate all POIs across all floors for global multi-floor search
+  const allPois = useMemo(() => {
+    const f1 = getFloorEnvironment(1).pois;
+    const f2 = getFloorEnvironment(2).pois;
+    const f3 = getFloorEnvironment(3).pois;
+    const map = new Map<string, POI>();
+    [...f1, ...f2, ...f3, ...pois].forEach((p) => map.set(p.id, p));
+    return Array.from(map.values());
+  }, [pois]);
 
   // POI Operations
   const handleAddPoi = (newPoi: POI) => {
@@ -126,16 +152,31 @@ export default function App() {
   };
 
   const handleExportPois = () => {
-    const blob = new Blob([JSON.stringify(pois, null, 2)], { type: 'application/json' });
+    const payload = {
+      venue: projectMetadata.venueName,
+      floor: activeFloor,
+      coordinateSystem: projectMetadata.coordinateSystem,
+      unit: projectMetadata.unit,
+      exportedAt: new Date().toISOString(),
+      pois,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `namma_space_pois_floor3_${Date.now()}.json`;
+    a.download = `namma_space_pois_floor${activeFloor}_${Date.now()}.json`;
     a.click();
   };
 
-  const handleImportPois = (imported: POI[]) => {
-    setPois(imported);
+  const handleImportPois = (imported: unknown) => {
+    let listToValidate: unknown = imported;
+    if (imported && typeof imported === 'object' && !Array.isArray(imported) && 'pois' in imported) {
+      listToValidate = (imported as { pois: unknown }).pois;
+    }
+    const { validPois } = validatePOIList(listToValidate, pois);
+    if (validPois.length > 0) {
+      setPois(validPois);
+    }
   };
 
   const handleExportProject = () => {
@@ -319,6 +360,13 @@ export default function App() {
                 onToggleLabels={() => setShowLabels(!showLabels)}
                 customModelUrl={customModelUrl}
                 onNavigateToPoi={handleNavigateToPoi}
+                onClearRoute={handleClearRoute}
+                onRecalculateRoute={handleRecalculateRoute}
+                onPickCoordinate={(c) => {
+                  setPickedCoordinate(c);
+                  setIsPickingCoordinate(false);
+                }}
+                isPickingCoordinate={isPickingCoordinate}
               />
 
               {/* Selected Destination Quick Floating Card (Top Left overlay) */}
@@ -347,17 +395,27 @@ export default function App() {
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between pt-1">
+                    <div className="flex items-center justify-between pt-1 gap-2">
                       <span className="text-[10px] uppercase font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">
                         {selectedPoi.category}
                       </span>
-                      <button
-                        onClick={() => handleNavigateToPoi(selectedPoi)}
-                        className="px-3 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-1 shadow transition-transform active:scale-95"
-                      >
-                        <Navigation className="w-3 h-3" />
-                        Navigate Here
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        {activeRoute?.success && (
+                          <button
+                            onClick={handleClearRoute}
+                            className="px-2.5 py-1 rounded-lg bg-[#202730] hover:bg-[#28323e] text-slate-300 border border-[#303943] text-xs font-medium transition-colors"
+                          >
+                            Clear
+                          </button>
+                        )}
+                        <button
+                          onClick={() => handleNavigateToPoi(selectedPoi)}
+                          className="px-3 py-1 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-1 shadow transition-transform active:scale-95"
+                        >
+                          <Navigation className="w-3 h-3" />
+                          {activeRoute?.success ? 'Recalculate' : 'Navigate Here'}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -371,7 +429,10 @@ export default function App() {
               <div className="lg:col-span-5 h-full overflow-hidden">
                 <PoiManager
                   pois={pois}
+                  allPois={allPois}
                   selectedPoiId={selectedPoiId}
+                  activeFloor={activeFloor}
+                  onChangeFloor={handleChangeFloor}
                   onSelectPoi={(poi) => {
                     if (poi) {
                       setSelectedPoiId(poi.id);
@@ -385,6 +446,10 @@ export default function App() {
                   onExportPois={handleExportPois}
                   onImportPois={handleImportPois}
                   userPosition={userPosition}
+                  obstacles={obstacles}
+                  pickedCoordinate={pickedCoordinate}
+                  onTogglePickMode={setIsPickingCoordinate}
+                  isPickingCoordinate={isPickingCoordinate}
                 />
               </div>
 
@@ -408,6 +473,13 @@ export default function App() {
                   onToggleLabels={() => setShowLabels(!showLabels)}
                   customModelUrl={customModelUrl}
                   onNavigateToPoi={handleNavigateToPoi}
+                  onClearRoute={handleClearRoute}
+                  onRecalculateRoute={handleRecalculateRoute}
+                  onPickCoordinate={(c) => {
+                    setPickedCoordinate(c);
+                    setIsPickingCoordinate(false);
+                  }}
+                  isPickingCoordinate={isPickingCoordinate}
                 />
               </div>
             </div>
@@ -450,6 +522,8 @@ export default function App() {
                   onToggleLabels={() => setShowLabels(!showLabels)}
                   customModelUrl={customModelUrl}
                   onNavigateToPoi={handleNavigateToPoi}
+                  onClearRoute={handleClearRoute}
+                  onRecalculateRoute={handleRecalculateRoute}
                 />
               </div>
             </div>

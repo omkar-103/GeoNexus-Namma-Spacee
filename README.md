@@ -127,8 +127,9 @@ GeoNexus-Namma-Space/
 
 ### Step 1: Clone Repository
 ```bash
-git clone https://github.com/geonexus/namma-space.git
-cd namma-space
+git clone https://github.com/omkar-103/GeoNexus-Namma-Spacee.git
+cd GeoNexus-Namma-Spacee
+git checkout round-2-poi-navigation
 ```
 
 ### Step 2: Install Dependencies
@@ -169,11 +170,18 @@ npm run preview
 All core mathematical algorithms are decoupled from the browser DOM and verified through the native Node.js test runner:
 
 ```bash
-# Run all automated unit tests
+# Run all automated unit and integration tests
 npm test
 
-# Output summary: 10/10 tests pass across pathfinding, search, and clustering
+# Output summary: 25/25 tests pass across clustering, pathfinding, search, POI validation, and route auditing
 ```
+
+### Round 2 Deliverables & Documentation
+- [Round 2 Implementation Report](docs/round-2/ROUND_2_IMPLEMENTATION_REPORT.md)
+- [Round 2 Testing & Validation Summary](docs/round-2/ROUND_2_TESTING_AND_VALIDATION.md)
+- [Round 2 Baseline Audit](docs/round-2/ROUND_2_BASELINE_AUDIT.md)
+- [Round 2 Demo Video Script](docs/round-2/ROUND_2_DEMO_SCRIPT.md)
+- [Round 2 Submission Checklist](docs/round-2/ROUND_2_SUBMISSION_CHECKLIST.md)
 
 ---
 
